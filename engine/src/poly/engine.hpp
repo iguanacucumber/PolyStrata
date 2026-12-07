@@ -134,6 +134,9 @@ struct Options {
                                   ///< disk through the Direct row reader (the Flash Next engine's own); by default the
                                   ///< table is mapped on host, as before
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
+    bool uma_zero_copy = false;   ///< STRATA_UMA_ZERO_COPY=1 on an APU: the experts' arena is host memory that both the
+                                  ///< CPU and the GPU read, instead of a GTT copy (device alias must equal the host
+                                  ///< pointer; default off)
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
 #else
@@ -1290,6 +1293,9 @@ protected:
     size_t exp_at_ = 0;
     Mapped arena_;               ///< its VRAM, when the card maps VRAM a piece at a time
     bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
+    bool uma_ = false;           ///< the UMA expert arena: host memory the GPU reads at its own address
+    uint8_t* uma_host_ = nullptr;///< its host view (== exp_ on an APU); in host_allocs_
+    size_t uma_bytes_ = 0;
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
     size_t pg_ = 0;              ///< the pool's handle size

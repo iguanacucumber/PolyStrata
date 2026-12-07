@@ -2233,7 +2233,7 @@ void Engine::shrink_cache(size_t bytes) {
     // experts between slots mid-answer (cover() calls it when the attention caches grow, and mind_vram() when
     // another program takes VRAM), which is exactly the change the freeze is there to keep out.  A frozen
     // answer's cache is the one its first token saw; the request after it may size it again.
-    if (freeze_experts_) return;
+    if (freeze_experts_ || opt_.uma_zero_copy) return;
     size_t cut = arena_.mapped;
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     settle_swaps();
@@ -2912,7 +2912,7 @@ void Engine::fill_expert_cache() {
     // STRATA_GPU_EXPERTS=0 caches nothing: its line (FNV's starting value, no pairs) is printed here, before the
     // returns below for a cache of no bytes, so that every N prints one
     if (expert_cap_ == 0) std::fprintf(stderr, "strata-poly: cache set 0 experts fnv %016llx\n", 14695981039346656037ULL);
-    if (!claim_later && free_b <= reserve) return short_of(0, 0);
+    if (!claim_later && free_b <= reserve && !opt_.uma_zero_copy) return short_of(0, 0);
 
     struct Cand {
         int il, e;
@@ -2991,6 +2991,11 @@ void Engine::fill_expert_cache() {
 #endif
                        full_bytes_ > 0 ? full_bytes_ : all;
     size_t arena = std::min({all, free_b - reserve, arena_.base ? arena_.reserved - 256 : most});
+    if (opt_.uma_zero_copy) {   // host memory: its size comes from the RAM the PC can give, not the card's pool
+        const size_t ram = ram_available();
+        const size_t room = ram > (2ULL << 30) ? ram - (2ULL << 30) : 0;
+        arena = std::min({all, room, free_b > reserve ? free_b - reserve : (size_t) 0});
+    }
 #if defined(STRATA_GPU_METAL)
     size_t metal_cap = 0, metal_stage_need = 0;
     if (opt_.metal_balanced) {
@@ -3016,7 +3021,31 @@ void Engine::fill_expert_cache() {
 #endif
     if (expert_cap_ > 0 && arena < all) short_of(arena, all);
     if (arena == 0) return;
-    if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
+    if (opt_.uma_zero_copy) {
+        // One pinned host allocation, its device alias the host pointer itself: the GPU reads the bytes the CPU
+        // wrote, and no GTT copy of them exists.  A card whose mapped alias is another address falls back.
+        void* hp = nullptr;
+        void* dp = nullptr;
+        cudaError_t e = hipHostMalloc(&hp, arena + 256, hipHostMallocPortable | hipHostMallocMapped);
+        if (e == cudaSuccess) e = cudaHostGetDevicePointer(&dp, hp, 0);
+        if (e != cudaSuccess || dp != hp) {
+            if (hp) hipHostFree(hp);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata-poly: UMA zero-copy unavailable (%s): the card's VRAM is used instead\n",
+                         cudaGetErrorString(e));
+            opt_.uma_zero_copy = false;
+        } else {
+            uma_host_ = exp_ = (uint8_t*) hp;
+            uma_bytes_ = arena + 256;
+            host_allocs_.push_back(hp);
+            std::memset(uma_host_, 0, uma_bytes_);   // the slots' tails stay zero (kTail)
+            std::fprintf(stderr, "strata-poly: UMA arena: %zu MiB of host memory, the GPU reads it at the same "
+                                 "address\n", uma_bytes_ >> 20);
+        }
+    }
+    if (opt_.uma_zero_copy) {
+        // the arena above: nothing to map or allocate
+    } else if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
 #ifdef STRATA_VMM_EQUAL_PIECES
         // with equal pieces, a whole number of kArenaPiece, so that its pieces can all be of that size (vmm_map())
         if (!arena_.base) {
@@ -3075,7 +3104,7 @@ void Engine::fill_expert_cache() {
     metal_cache_bytes_ = arena + 256;
     if (!opt_.metal_balanced)
 #endif
-    zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
+    if (!opt_.uma_zero_copy) zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
     // Which experts is by value; where they go is by layer, a layer's side by side in the experts' order.
     std::vector<Cand> taken;
     size_t room = arena;
@@ -3110,9 +3139,16 @@ void Engine::fill_expert_cache() {
         const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
         const uint8_t* u_src = L.exp_up + e * L.u_stride;
         const uint8_t* d_src = L.exp_down + e * L.d_bytes;
-        h2d(s, g_src, L.gu_bytes);
-        h2d(s + L.gu_bytes, u_src, L.u_bytes);
-        h2d(s + L.gu2(), d_src, L.d_bytes);
+        if (opt_.uma_zero_copy) {
+            const size_t off = (size_t) (s - exp_);
+            std::memcpy(uma_host_ + off, g_src, L.gu_bytes);
+            std::memcpy(uma_host_ + off + L.gu_bytes, u_src, L.u_bytes);
+            std::memcpy(uma_host_ + off + L.gu2(), d_src, L.d_bytes);
+        } else {
+            h2d(s, g_src, L.gu_bytes);
+            h2d(s + L.gu_bytes, u_src, L.u_bytes);
+            h2d(s + L.gu2(), d_src, L.d_bytes);
+        }
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) {
             const size_t used = L.gu2() + L.d_bytes;
@@ -3235,7 +3271,7 @@ void Engine::resize_card_cache(int mib) {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     // As shrink_cache(): a frozen answer's cache does not change under it (the vram API resizes between
     // requests; unfreeze_experts() ends the freeze before one begins).  STRATA_GPU_EXPERTS holds it for the run.
-    if (freeze_experts_ || expert_cap_ >= 0) return;
+    if (freeze_experts_ || expert_cap_ >= 0 || opt_.uma_zero_copy) return;
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
     // Every Metal graph retains its indirect resources, including in the legacy memory mode.
@@ -3314,7 +3350,7 @@ bool Engine::mind_card_vram() {
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
-    if (freeze_experts_) return false;
+    if (freeze_experts_ || opt_.uma_zero_copy) return false;
     OnCard here(device_, split_);
     if (!vmm_) {   // a cache in one allocation is filled again
         size_t free_b = 0, total_b = 0;
@@ -3660,7 +3696,7 @@ size_t Engine::other_rows() const {
 // written (follow()), in place of a wait here: 57 ms for the 148 experts Gemma 4 lent a read's staging buffer.
 // Options::lock_experts: an expert that comes back this way keeps its slot in the mirror (refills_mirror()).
 int Engine::grow_cache(size_t bytes, bool later) {
-    if (!vmm_ || !exp_) return 0;
+    if (!vmm_ || !exp_ || opt_.uma_zero_copy) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
     later = later && n_swap_ > 0;
@@ -4244,6 +4280,21 @@ void Engine::load(const Options& o) {
                              "(STRATA_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
                              "and the only cache change after load is the serve VRAM resize\n");
     }
+#if defined(STRATA_USE_HIP)
+    // STRATA_UMA_ZERO_COPY=1: an APU's expert arena in host memory, which the GPU reads at the same address - no GTT
+    // copy of the experts and no second copy of their bytes.  Only where the device alias of a pinned host allocation
+    // is the host pointer itself (checked where the arena is allocated); an upload, a swap or a pool would copy again
+    // or move the memory, so they are off.  Opt-in, default off.
+    if (const char* v = std::getenv("STRATA_UMA_ZERO_COPY"); v && *v && v[0] != '0') {
+        opt_.uma_zero_copy = true;
+        opt_.ram_experts_mib = -1;
+        opt_.lock_experts = false;
+        opt_.vram_pool = false;
+        opt_.expert_swaps = 0;
+        std::fprintf(stderr, "strata-poly: STRATA_UMA_ZERO_COPY=1: the experts' arena is host memory the CPU and the "
+                             "GPU read at one address (no GTT copy)\n");
+    }
+#endif
     cudaStream_t st = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
     st_ = st;
@@ -4358,7 +4409,7 @@ void Engine::load(const Options& o) {
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
 #if !defined(STRATA_GPU_METAL)
-    fill_expert_card();
+    if (!opt_.uma_zero_copy) fill_expert_card();
 #endif
     trim_stage();
     ensure_stage();
