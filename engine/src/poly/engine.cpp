@@ -2992,9 +2992,12 @@ void Engine::fill_expert_cache() {
                        full_bytes_ > 0 ? full_bytes_ : all;
     size_t arena = std::min({all, free_b - reserve, arena_.base ? arena_.reserved - 256 : most});
     if (opt_.uma_zero_copy) {   // host memory: its size comes from the RAM the PC can give, not the card's pool
+        // The pinned arena does not count against the card's GTT pool on this runtime (its bytes are host pages the
+        // GPU reads at their own address), so only the RAM bounds it: all experts, less a margin for the dense
+        // weights, the attention caches and the OS.  A host allocation that fails falls back to the card's pool.
         const size_t ram = ram_available();
-        const size_t room = ram > (2ULL << 30) ? ram - (2ULL << 30) : 0;
-        arena = std::min({all, room, free_b > reserve ? free_b - reserve : (size_t) 0});
+        const size_t room = ram > (3ULL << 30) ? ram - (3ULL << 30) : 0;
+        arena = std::min(all, room);
     }
 #if defined(STRATA_GPU_METAL)
     size_t metal_cap = 0, metal_stage_need = 0;
